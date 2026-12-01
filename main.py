@@ -17,6 +17,8 @@ CONFIG_NAME = "config.json"
 GAMELIST_NAME = "gamelist.json.gz"
 GAMELIST_TTL = 24 * 3600
 GAMELIST_URL = "/api/gamelist?platform=steam_deck"
+# 网易 UU 的客户端标识头。实测 gamelist 不带也能拿到数据，统一带上更稳。
+NTES_UU = "oqOM8D4QRlN9Sgoz"
 
 
 class Plugin:
@@ -136,6 +138,7 @@ class Plugin:
                 headers={
                     "Cookie": "sess=" + self._clean_sess(self._read_config().get("sess", "")),
                     "User-Agent": "UURouter/6.5.7 (iPhone; iOS 18.5)",
+                    "ntes-uu": NTES_UU,
                     "Accept": "*/*",
                     "Accept-Encoding": "gzip",
                 },
