@@ -82,12 +82,13 @@ function FaBolt (props) {
   return GenIcon({"attr":{"viewBox":"0 0 320 512"},"child":[{"tag":"path","attr":{"d":"M296 160H180.6l42.6-129.8C227.2 15 215.7 0 200 0H56C44 0 33.8 8.9 32.2 20.8l-32 240C-1.7 275.2 9.5 288 24 288h118.7L96.6 482.5c-3.6 15.2 8 29.5 23.3 29.5 8.4 0 16.4-4.4 20.8-12l176-304c9.3-15.9-2.2-36-20.7-36z"},"child":[]}]})(props);
 }
 
-// @ts-nocheck
-
-
-const UUMonitorContent = () => {
+const UUContent = () => {
+    const [sess, setSess] = SP_REACT.useState("");
+    const [busy, setBusy] = SP_REACT.useState(false);
+    const [msg, setMsg] = SP_REACT.useState("");
     const [uiToggleState, setUiToggleState] = SP_REACT.useState(false);
     const [realTextState, setRealTextState] = SP_REACT.useState(false);
+    const saveTimer = SP_REACT.useRef(null);
     const [monitorEnabled, setMonitorEnabled] = SP_REACT.useState(() => {
         const saved = localStorage.getItem("areuok_monitor_enabled");
         if (saved === null) {
@@ -108,6 +109,14 @@ const UUMonitorContent = () => {
         }
     };
     SP_REACT.useEffect(() => {
+        const getCfg = callable('get_uu_config');
+        getCfg()
+            .then((c) => {
+            setSess(c.sess || "");
+            if (c.mac)
+                setMsg(`本机设备 mac: ${c.mac}`);
+        })
+            .catch((e) => console.error(e));
         fetchRealStatus();
         const localListener = (isConnected) => {
             setUiToggleState(isConnected);
@@ -116,11 +125,61 @@ const UUMonitorContent = () => {
         addEventListener("uu_status_change", localListener);
         return () => {
             removeEventListener("uu_status_change", localListener);
+            if (saveTimer.current)
+                clearTimeout(saveTimer.current);
         };
     }, []);
-    const handleToggleClick = () => {
-        setUiToggleState((prev) => !prev);
-        setTimeout(fetchRealStatus, 200);
+    // 输入即存：停顿 600ms 后自动写入后端，开关随时可用最新 sess
+    const onSessChange = (value) => {
+        setSess(value);
+        if (saveTimer.current)
+            clearTimeout(saveTimer.current);
+        saveTimer.current = setTimeout(async () => {
+            try {
+                const saveCfg = callable('save_uu_config');
+                await saveCfg(value.trim());
+                setMsg("sess 已保存");
+            }
+            catch (e) {
+                console.error(e);
+            }
+        }, 600);
+    };
+    // 一个开关控制启停：开＝uu_start，关＝uu_stop
+    const toggleAcc = async (turnOn) => {
+        if (busy)
+            return;
+        if (!sess.trim() && turnOn) {
+            toaster.toast({ title: "Are U OK", body: "请先填入 sess" });
+            return;
+        }
+        setBusy(true);
+        setUiToggleState(turnOn);
+        setRealTextState(turnOn);
+        setMsg(turnOn ? "正在开启加速..." : "正在停止加速...");
+        try {
+            const fn = callable(turnOn ? 'uu_start' : 'uu_stop');
+            const r = await fn();
+            const text = r.message || `状态: ${r.status || 'unknown'}`;
+            setMsg(text);
+            toaster.toast({ title: "Are U OK", body: text });
+            if (r && r.ok === false) {
+                setUiToggleState(!turnOn);
+                setRealTextState(!turnOn);
+            }
+            else {
+                // 云端下发到网卡有 3~5 秒延迟，稍后回读一次真实状态
+                setTimeout(fetchRealStatus, 4500);
+            }
+        }
+        catch (e) {
+            const text = "调用失败: " + String(e);
+            setMsg(text);
+            toaster.toast({ title: "Are U OK", body: text });
+            setUiToggleState(!turnOn);
+            setRealTextState(!turnOn);
+        }
+        setBusy(false);
     };
     const handleMonitorToggle = async (enabled) => {
         setMonitorEnabled(enabled);
@@ -133,14 +192,10 @@ const UUMonitorContent = () => {
             console.error(e);
         }
     };
-    return (window.SP_REACT.createElement(DFL.PanelSection, { title: "ARE U OK \u72B6\u6001\u76D1\u63A7" },
-        window.SP_REACT.createElement(DFL.PanelSectionRow, null,
-            window.SP_REACT.createElement(DFL.ToggleField, { label: "\u5F53\u524D\u52A0\u901F\u72B6\u6001", description: realTextState ? "已连接 (TUN 虚拟网卡活跃)" : "未连接", checked: uiToggleState, onChange: handleToggleClick })),
-        window.SP_REACT.createElement(DFL.PanelSectionRow, null,
-            window.SP_REACT.createElement(DFL.ToggleField, { label: "\u540E\u53F0\u72B6\u6001\u76D1\u542C", description: monitorEnabled ? "已开启 (状态变化时自动通知)" : "已关闭 (不再后台耗电)", checked: monitorEnabled, onChange: handleMonitorToggle }))));
+    return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "UU \u4E91\u7AEF\u52A0\u901F", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "\u624B\u673A\u7AEF sess\uFF08\u7EA6 15 \u5929\u6709\u6548\uFF09", value: sess, onChange: (e) => onSessChange(e?.target?.value ?? e ?? "") }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: busy ? "处理中..." : "加速开关", description: realTextState ? "已连接 (TUN 虚拟网卡活跃)" : "未连接", checked: uiToggleState, onChange: (v) => toggleAcc(!!v) }) }), msg ? (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { style: { fontSize: "11px", opacity: 0.7, wordBreak: "break-all" }, children: msg }) })) : null] }), SP_JSX.jsx(DFL.PanelSection, { title: "ARE U OK \u72B6\u6001\u76D1\u63A7", children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "\u540E\u53F0\u72B6\u6001\u76D1\u542C", description: monitorEnabled ? "已开启 (状态变化时自动通知)" : "已关闭 (不再后台耗电)", checked: monitorEnabled, onChange: handleMonitorToggle }) }) })] }));
 };
 var index = DFL.definePlugin((serverApi) => {
-    console.log("🔥 AreUOK Dev: 插件环境初始化");
+    console.log("🔥 AreUOK: 插件环境初始化");
     const globalListener = (isConnected) => {
         toaster.toast({
             title: "Are U OK",
@@ -149,7 +204,7 @@ var index = DFL.definePlugin((serverApi) => {
         });
     };
     addEventListener("uu_status_change", globalListener);
-    // 前端加载完毕，直接读取本地存储并告知后端（不再等谁，直接发）
+    // 前端加载完毕，直接读取本地存储并告知后端
     let initialEnabled = localStorage.getItem("areuok_monitor_enabled");
     if (initialEnabled === null) {
         initialEnabled = "true";
@@ -158,9 +213,9 @@ var index = DFL.definePlugin((serverApi) => {
     const setBackendStatus = callable('set_monitor_enabled');
     setBackendStatus(initialEnabled === "true").catch(console.error);
     return {
-        title: window.SP_REACT.createElement("div", { className: DFL.staticClasses.Title }, "ARE U OK"),
-        content: window.SP_REACT.createElement(UUMonitorContent, null),
-        icon: window.SP_REACT.createElement(FaBolt, null),
+        title: SP_JSX.jsx("div", { className: DFL.staticClasses.Title, children: "ARE U OK" }),
+        content: (SP_JSX.jsx(SP_JSX.Fragment, { children: SP_JSX.jsx(UUContent, {}) })),
+        icon: SP_JSX.jsx(FaBolt, {}),
         onDismount() {
             removeEventListener("uu_status_change", globalListener);
         },
