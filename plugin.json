@@ -1,16 +1,16 @@
 {
   "name": "AreUOK",
-  "author": "rog",
+  "author": "flomonce",
   "flags": [
     "root"
   ],
   "api_version": 1,
-  "version": "1.2.3",
+  "version": "2.0.0",
   "publish": {
     "tags": [
       "utility"
     ],
-    "description": "Are U OK Monitor",
+    "description": "UU 加速器远程启停与线路选择",
     "image": ""
   }
 }
