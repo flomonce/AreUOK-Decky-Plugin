@@ -140,6 +140,10 @@ const RouteModal = ({ closeModal }) => {
     const [saving, setSaving] = SP_REACT.useState(false);
     const [sess, setSess] = SP_REACT.useState("");
     const [sessEditing, setSessEditing] = SP_REACT.useState(false);
+    // 草稿态：编辑时不碰 sess 本体，只有保存成功才写回。
+    const [sessDraft, setSessDraft] = SP_REACT.useState("");
+    // 行内提示：ok=已保存，err=保存失败，空=不显示。不弹 toast。
+    const [sessMsg, setSessMsg] = SP_REACT.useState("");
     const [busyZone, setBusyZone] = SP_REACT.useState(false);
     // 打开弹窗时必须先知道"当前在用哪个线路"，否则会把空 state 当默认值渲染。
     // routeLoading 期间不显示"没有匹配的游戏"这类结论性文案，routeErr 表示没读到。
@@ -262,12 +266,32 @@ const RouteModal = ({ closeModal }) => {
     }, [games]);
     // 与手机 App 一致：必须选到具体服务器才能保存，不接受空 server_id
     const canSave = !!(game && zoneId && serverId);
+    // 保存 sess：成功才写回本体并显示"已保存"，失败保持编辑态并报红。
+    // 这里不发通知——通知开关只管加速启停，sess 保存不占用它（问题 2）。
     const saveSess = async (value) => {
-        setSess(value);
-        const saveCfg = callable("save_uu_config");
-        await saveCfg(value.trim()).catch(() => { });
-        toastOnce("sess 已保存");
+        try {
+            const saveCfg = callable("save_uu_config");
+            const r = await saveCfg(value.trim());
+            if (r && r.ok) {
+                setSess(value.trim());
+                setSessMsg("ok");
+                return true;
+            }
+            setSessMsg("err");
+            return false;
+        }
+        catch (e) {
+            setSessMsg("err");
+            return false;
+        }
     };
+    // 行内提示 1.5 秒后自动消失，不需要用户手动清。
+    SP_REACT.useEffect(() => {
+        if (!sessMsg)
+            return;
+        const t = setTimeout(() => setSessMsg(""), 1500);
+        return () => clearTimeout(t);
+    }, [sessMsg]);
     const doSave = async () => {
         if (!canSave || saving)
             return;
@@ -324,19 +348,17 @@ const RouteModal = ({ closeModal }) => {
             window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", opacity: 0.8 } },
                 window.SP_REACT.createElement("span", null, "\u624B\u673A\u7AEFsess"),
                 sessEditing ? (window.SP_REACT.createElement(DFL.Focusable, { style: { flex: 1 } },
-                    window.SP_REACT.createElement(DFL.TextField, { value: sess, onChange: (e) => setSess(e?.target?.value ?? e ?? ""), onBlur: () => {
+                    window.SP_REACT.createElement(DFL.TextField, { value: sessDraft, onChange: (e) => setSessDraft(e?.target?.value ?? e ?? "") }))) : (window.SP_REACT.createElement("span", { style: { flex: 1, fontFamily: "monospace" } }, sess ? sess.slice(0, 8) + "……" + sess.slice(-4) : "未设置")),
+                sessMsg === "ok" ? (window.SP_REACT.createElement("span", { style: { fontSize: 11, color: "#7ee787" } }, "\u5DF2\u4FDD\u5B58")) : sessMsg === "err" ? (window.SP_REACT.createElement("span", { style: { fontSize: 11, color: "#ffb4b4" } }, "\u4FDD\u5B58\u5931\u8D25")) : null,
+                sessEditing ? (window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "auto", minWidth: "auto", padding: "4px 12px", fontSize: "12px" }, focusable: true, onClick: async () => {
+                        // 成功才回到打码显示；失败留在编辑态，直接改了重试
+                        if (await saveSess(sessDraft))
                             setSessEditing(false);
-                            saveSess(sess);
-                        } }))) : (window.SP_REACT.createElement("span", { style: { flex: 1, fontFamily: "monospace" } }, sess ? sess.slice(0, 8) + "……" + sess.slice(-4) : "未设置")),
-                window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "auto", minWidth: "auto", padding: "4px 12px", fontSize: "12px" }, focusable: true, onClick: () => {
-                        if (sessEditing) {
-                            setSessEditing(false);
-                            saveSess(sess);
-                        }
-                        else {
-                            setSessEditing(true);
-                        }
-                    } }, sessEditing ? "保存" : "编辑")),
+                    } }, "\u4FDD\u5B58")) : (window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "auto", minWidth: "auto", padding: "4px 12px", fontSize: "12px" }, focusable: true, onClick: () => {
+                        setSessDraft(sess);
+                        setSessMsg("");
+                        setSessEditing(true);
+                    } }, "\u7F16\u8F91"))),
             window.SP_REACT.createElement(DFL.Focusable, null,
                 window.SP_REACT.createElement(DFL.TextField, { label: "\u641C\u7D22\u6E38\u620F", value: q, onChange: (e) => {
                         const v = e?.target?.value ?? e ?? "";
@@ -388,14 +410,9 @@ const UUContent = () => {
     const [uiToggleState, setUiToggleState] = SP_REACT.useState(false);
     const [realTextState, setRealTextState] = SP_REACT.useState(false);
     const [current, setCurrent] = SP_REACT.useState({});
-    const [monitorEnabled, setMonitorEnabled] = SP_REACT.useState(() => {
-        const saved = localStorage.getItem("areuok_monitor_enabled");
-        if (saved === null) {
-            localStorage.setItem("areuok_monitor_enabled", "true");
-            return true;
-        }
-        return saved === "true";
-    });
+    // 初值给 true（新装用户应该收到通知），挂载后立刻用后端值覆盖一次。
+    // 绝不用 localStorage：那是上一版"每次加载压过配置文件"的元凶。
+    const [monitorEnabled, setMonitorEnabled] = SP_REACT.useState(true);
     const fetchRealStatus = async () => {
         try {
             const checkTunFunc = callable("check_tun");
@@ -462,6 +479,11 @@ const UUContent = () => {
         // 这个"动一下"就是"确实查过了"的反馈，是有意保留的。
         fetchRealStatus();
         fetchCurrent();
+        // 通知开关：用后端持久化的值覆盖前端的默认 true，只读一次，不回写。
+        const getNotify = callable("get_monitor_enabled");
+        getNotify()
+            .then((v) => typeof v === "boolean" && setMonitorEnabled(v))
+            .catch(console.error);
         const localListener = (isConnected) => {
             setRealTextState(isConnected);
             // 事件也同步开关（1.1 版行为），但正在操作时让 verifyTun 独占，
@@ -469,6 +491,10 @@ const UUContent = () => {
             if (!busyRef.current) {
                 setUiToggleState(isConnected);
             }
+            // 顺带刷新线路那一行：后端在隧道出现时会先查云端再发这个事件，
+            // 此时本地 last_game 已经是真实线路，这里重读就能显示正确游戏。
+            // get_current_route 是纯本地读取，不会产生额外网络请求。
+            fetchCurrent();
         };
         addEventListener("uu_status_change", localListener);
         return () => {
@@ -528,12 +554,13 @@ const UUContent = () => {
     };
     const handleMonitorToggle = async (enabled) => {
         setMonitorEnabled(enabled);
-        localStorage.setItem("areuok_monitor_enabled", enabled.toString());
         try {
             const setBackendStatus = callable("set_monitor_enabled");
             await setBackendStatus(enabled);
         }
         catch (e) {
+            // 后端没写成功就回弹，避免界面显示"已关"但实际还在弹通知
+            setMonitorEnabled(!enabled);
             console.error(e);
         }
     };
@@ -596,13 +623,9 @@ var index = DFL.definePlugin((serverApi) => {
         });
     };
     addEventListener("uu_status_change", globalListener);
-    let initialEnabled = localStorage.getItem("areuok_monitor_enabled");
-    if (initialEnabled === null) {
-        initialEnabled = "true";
-        localStorage.setItem("areuok_monitor_enabled", "true");
-    }
-    const setBackendStatus = callable("set_monitor_enabled");
-    setBackendStatus(initialEnabled === "true").catch(console.error);
+    // 这里以前有一句"读不到 localStorage 就写 true 并推给后端"，
+    // 它会让配置文件里的 notify_enabled=false 在每次加载时被强制改回 true。
+    // 现在由 UUContent 挂载后用 get_monitor_enabled 读回真实值，不再覆盖。
     return {
         title: window.SP_REACT.createElement("div", { className: DFL.staticClasses.Title }, "ARE U OK"),
         content: (window.SP_REACT.createElement(window.SP_REACT.Fragment, null,

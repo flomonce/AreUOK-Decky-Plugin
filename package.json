@@ -1,7 +1,7 @@
 {
   "name": "areuok-dev",
   "type": "module",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "Are U OK Plugin",
   "scripts": {
     "build": "rollup -c",

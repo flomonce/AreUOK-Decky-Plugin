@@ -358,8 +358,11 @@ class Plugin:
     async def _sync_from_cloud(self) -> bool:
         """后台校正：拉一次云端，把线路与加速状态写回本地。
 
-        只在两种地方调用：插件启动（_main）与系统唤醒。界面上任何操作都不
-        走这里——读一律读本地，写有自己的路径。失败静默返回 False。
+        从三处调用，都是"后台检测到变化"，界面本身永远不触发：
+          1. 插件启动（_main）
+          2. 系统唤醒
+          3. 隧道出现（_emit_status(True)，含手机 App 启动加速）
+        读接口一律读本地，写有自己的路径。失败静默返回 False。
         """
         try:
             _, rec, _, device = await asyncio.wait_for(self._get_device_setting(), 8)
@@ -383,7 +386,7 @@ class Plugin:
             if isinstance(st, dict) and st.get("status"):
                 self._set_acc_status(st.get("status"))
         decky.logger.info(
-            f"启动校正完成: 加速状态={self._acc_status} "
+            f"后台校正完成: 加速状态={self._acc_status} "
             f"线路={(self._read_config().get('last_game') or {}).get('server_name', '')}"
         )
         return True
@@ -893,6 +896,14 @@ class Plugin:
         data = self._ensure_gamelist_memory()
         return {"ok": bool(ok and data), "count": len(data["games"]) if data else 0}
 
+    async def get_monitor_enabled(self):
+        """通知开关的真实值（以 config.json 的 notify_enabled 为准）。
+
+        前端只读不改：新装默认 True，用户关过一次就是 False，重启插件后
+        这个值不会因为 localStorage 缺失被覆盖回 True。
+        """
+        return bool(self.monitor_enabled)
+
     async def set_monitor_enabled(self, enabled: bool):
         """只管"要不要弹通知"，不管"要不要监听"。
 
@@ -957,10 +968,21 @@ class Plugin:
         状态事件永远发（前端要靠它把开关打回真实状态），第二个参数 notify
         只决定"要不要弹 toast"。这样通知开关纯粹就是通知，不承担状态同步。
 
-        不发网络请求：只把本机的加速状态落到本地缓存，界面下次读到的就是
-        新的值。
+        联网规则：
+          - 隧道出现（connected=True）→ 先查一次云端并落盘，再发通知。
+            必须"先查后发"：通知里的线路文本读的是本地 last_game，若先发通知
+            再异步查询，通知里永远是上一次的游戏（手机端开加速时尤其明显）。
+            查询最多等 5 秒，超时就按现有记录发，不能让通知无限期挂着。
+          - 隧道消失 → 不联网，只更新本地状态（停止时的记录早已写好）。
         """
         self._set_acc_status("acced" if connected else "noacc")
+        if connected:
+            try:
+                await asyncio.wait_for(self._sync_from_cloud(), 5)
+            except asyncio.TimeoutError:
+                decky.logger.warning("连接通知前查询线路超时，使用现有记录")
+            except Exception as e:
+                decky.logger.error(f"连接通知前查询线路失败: {e}")
         await decky.emit(
             "uu_status_change", connected, self._route_text(), bool(self.monitor_enabled)
         )

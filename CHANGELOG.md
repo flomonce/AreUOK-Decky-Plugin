@@ -1,6 +1,6 @@
-# 变更记录（v2.0.0 → v2.2.2）
+# 变更记录（v2.0.0 → v2.2.3）
 
-> 基线：`ff3f725`（v2.0.0）→ 当前 `v2.2.2`
+> 基线：`ff3f725`（v2.0.0）→ 当前 `v2.2.3`
 > 用途：后续升级时对照，避免重复踩坑、避免误删关键逻辑。
 
 ---
@@ -13,6 +13,7 @@
 | 2.1.0 | 界面改为**纯本地读取**，只有启动/唤醒时后台校正云端 |
 | 2.2.0 | 线路失配时**重拉列表再匹配**，仍失配且加速中则**断开并改选新线路** |
 | 2.2.2 | 界面标签 `sess` → `手机端sess`；打包脱敏；版本号 |
+| 2.2.3 | 修 sess 保存/通知开关（问题 1–3）；手机端加速时自动校正线路 |
 
 ---
 
@@ -256,3 +257,71 @@ grep -o '"version": "[^"]*"' plugin.json
 
 **回归重点**：任何改动都要保证
 「`get_routes` 与 `get_current_route` 对同一配置返回完全相同的 zone/server」。
+
+---
+
+# 十一、v2.2.3 改动（在 v2.2.2 基础上）
+
+## 1. 修复「sess 保存按钮异常」（问题清单问题 1）
+
+- 引入独立的 `sessDraft` 草稿态：编辑只改草稿，**提交才落库**
+- 删除输入框的 `onBlur` 自动保存（它会抢在保存按钮 click 之前关掉编辑态，
+  导致粘贴后按钮看起来"消失"、并重复提交两次）
+- `saveSess` 改为先调接口、成功后才更新 `sess`；失败时保持旧值并显示红字
+- 保存结果用**行内提示**（`sessMsg`: ok/err，1.5 秒后消失），不弹 toast
+
+## 2. 修复「通知开关关闭仍弹 sess 已保存」（问题 2）
+
+- 删除 `toastOnce("sess 已保存")`
+- 语义明确：用户手动点保存属于直接反馈，不受「状态通知」开关管辖
+
+## 3. 修复「通知开关被 localStorage 覆盖」（问题 3）
+
+- 前端**移除**所有 `areuok_monitor_enabled` 的读写（`grep` 应为 0 条）
+- 后端新增 `get_monitor_enabled()`，以 `config.json` 的 `notify_enabled` 为唯一真相
+- 删除 `definePlugin` 里强制 `set_monitor_enabled(localStorage值)` 的代码
+  （这是整条覆盖链的源头）
+- 全新安装仍默认开启通知（缺省 `True`）
+
+## 4. 手机端加速时自动校正线路
+
+**现象**：在手机 App 上选魔兽加速，插件面板仍显示暗黑；连接通知也报暗黑。
+
+**根因**：`ip monitor link` 检测到 tun163 出现时，`_emit_status` 只更新了本地
+`acc_status` 并未查询云端，而通知里的线路文本读的是本地 `last_game`（仍是旧游戏）。
+更早的版本用 `create_task` 异步查询，**通知在查询完成前就已发出**，所以永远是旧值。
+
+**修复**：
+
+```python
+async def _emit_status(self, connected: bool):
+    self._set_acc_status("acced" if connected else "noacc")
+    if connected:
+        try:
+            await asyncio.wait_for(self._sync_from_cloud(), 5)   # 先查，最多 5 秒
+        except asyncio.TimeoutError:
+            decky.logger.warning("连接通知前查询线路超时，使用现有记录")
+    await decky.emit("uu_status_change", connected, self._route_text(), ...)
+```
+
+- **先查后发**：查到真实线路并写入 `config.json` 后才发通知
+- **最多等 5 秒**，超时用现有记录发，不无限期挂着
+- 隧道**消失**时不联网（停止时的记录早已写好）
+
+前端配套：`localListener` 收到事件后增加 `fetchCurrent()`，让面板的
+「选择游戏线路」入口立刻刷新成新游戏。`get_current_route` 是纯本地读取，不产生网络请求。
+
+## 5. 联网策略（最终形态）
+
+| 场景 | 是否联网 |
+|---|---|
+| 隧道出现（含手机 App 启动加速） | ✓ 先查一次，最多 5 秒 |
+| 插件启动 / 系统唤醒 | ✓ 校正一次 |
+| 隧道消失 / 停止加速 | ✗ |
+| 面板打开 / 弹窗打开 | ✗ 纯本地 |
+
+## 6. 版本与构建
+
+- 版本号保持 `2.2.3`（未递增）
+- 构建：`pnpm build`，产物必须满足 `grep -c 'require(' dist/index.js` = 0
+- 仓库构建与掌机产物 md5 一致，确认二者为同一份代码
