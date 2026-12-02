@@ -14,6 +14,16 @@ __pycache__/
 *.chls
 *.chlsx
 
+# 运行时数据：首次装机由插件自动下载/生成，不进版本库
+# （gamelist.json.gz 约 531KB，可在无缓存时自动拉取）
+gamelist.json.gz
+gamelist.json.gz.tmp
+config.json
+settings/
+
+# 本机个人说明（含 sess / 本机 IP），只存在于掌机
+INSTALL-个人.md
+
 # 本地打包产物
 *.zip
 *.tar.gz
