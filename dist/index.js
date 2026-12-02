@@ -82,6 +82,9 @@ function FaBolt (props) {
   return GenIcon({"attr":{"viewBox":"0 0 320 512"},"child":[{"tag":"path","attr":{"d":"M296 160H180.6l42.6-129.8C227.2 15 215.7 0 200 0H56C44 0 33.8 8.9 32.2 20.8l-32 240C-1.7 275.2 9.5 288 24 288h118.7L96.6 482.5c-3.6 15.2 8 29.5 23.3 29.5 8.4 0 16.4-4.4 20.8-12l176-304c9.3-15.9-2.2-36-20.7-36z"},"child":[]}]})(props);
 }
 
+// @ts-nocheck
+
+
 const lineOf = (c) => [c.zone_name, c.server_name].filter(Boolean).join(" · ");
 // 通知节流：同一条消息在窗口期内只弹一次，互不相同的消息各自计时。
 // 断网时狂按开关会一路走到失败分支，没有节流就会把屏幕刷满。
@@ -138,6 +141,13 @@ const RouteModal = ({ closeModal }) => {
     const [sess, setSess] = SP_REACT.useState("");
     const [sessEditing, setSessEditing] = SP_REACT.useState(false);
     const [busyZone, setBusyZone] = SP_REACT.useState(false);
+    // 打开弹窗时必须先知道"当前在用哪个线路"，否则会把空 state 当默认值渲染。
+    // routeLoading 期间不显示"没有匹配的游戏"这类结论性文案，routeErr 表示没读到。
+    const [routeLoading, setRouteLoading] = SP_REACT.useState(true);
+    const [routeErr, setRouteErr] = SP_REACT.useState(false);
+    // 后端发现"上次线路在新列表里不存在"时会改选/断开，这里把原因摆出来，
+    // 否则用户只会看到线路莫名其妙变了。
+    const [routeNote, setRouteNote] = SP_REACT.useState("");
     SP_REACT.useEffect(() => {
         const getCfg = callable("get_uu_config");
         getCfg()
@@ -154,20 +164,35 @@ const RouteModal = ({ closeModal }) => {
             .catch((e) => setErr(String(e)))
             .finally(() => setLoading(false));
     }, []);
-    // 当前线路（打开弹窗时定位选中项）
+    // 当前线路（打开弹窗时定位选中项）。
+    // 后端 get_current_route 现在只读本地（config.json 的 last_game +
+    // gamelist 缓存），返回是同步级的，所以弹窗一打开就有真实的
+    // zone_id / server_id，保存按钮直接可点，断网时也一样。
     SP_REACT.useEffect(() => {
+        let alive = true;
         const getCur = callable("get_current_route");
         getCur()
             .then((r) => {
+            if (!alive)
+                return;
             const c = (r && r.current) || {};
             if (c.game_id) {
                 setGame({ game_id: c.game_id, game_name: c.game_name || "" });
                 setZoneId(c.zone_id || "");
                 setServerId(c.server_id || "");
                 setQ(c.game_name || "");
+                if (c.reason)
+                    setRouteNote(c.reason);
+            }
+            else if (!(r && r.ok)) {
+                setRouteErr(true);
             }
         })
-            .catch(() => { });
+            .catch(() => alive && setRouteErr(true))
+            .finally(() => alive && setRouteLoading(false));
+        return () => {
+            alive = false;
+        };
     }, []);
     // 选了游戏就拉它的分区表
     SP_REACT.useEffect(() => {
@@ -175,6 +200,9 @@ const RouteModal = ({ closeModal }) => {
             return;
         let alive = true;
         setBusyZone(true);
+        // 换游戏/换线路时先清掉上一次的列表，避免慢网下旧分区和"加载中"同时出现
+        setZones([]);
+        setServers({});
         const getRoutes = callable("get_routes");
         getRoutes(game.game_id)
             .then((r) => {
@@ -185,15 +213,27 @@ const RouteModal = ({ closeModal }) => {
                 const sv = r.servers || {};
                 setZones(zs);
                 setServers(sv);
-                // 分区一出现就选中第一组，保证"选了游戏就一定有一整套线路"，
-                // 不留分区/服务器为空的中间态。已选过的（打开弹窗定位当前线路）不覆盖。
-                const firstZone = zs[0];
-                const keepZone = zoneId && zs.some((z) => z.zone_id === zoneId);
-                const nextZone = keepZone ? zoneId : firstZone?.zone_id || "";
+                // 选中项以后端为准：后端已经校验过"这条线路真的可选"，
+                // 记录失效时会回退到该游戏的第一条可用线路。前端不再自己推断，
+                // 避免两边判断不一致导致选中一个不存在的 id。
+                const c = r.current || {};
+                const backendZone = c.zone_id && zs.some((z) => z.zone_id === c.zone_id) ? c.zone_id : "";
+                const backendServer = backendZone && (sv[backendZone] || []).some((s) => s.server_id === c.server_id)
+                    ? c.server_id
+                    : "";
+                // 用户在本局面板里改过选择时，尊重用户的选择，不被覆盖
+                const keepZone = !!zoneId && zs.some((z) => z.zone_id === zoneId);
+                const nextZone = keepZone ? zoneId : backendZone || zs[0]?.zone_id || "";
                 setZoneId(nextZone);
                 const pool = sv[nextZone] || [];
-                const keepServer = serverId && pool.some((s) => s.server_id === serverId);
-                setServerId(keepServer ? serverId : pool[0]?.server_id || "");
+                const keepServer = nextZone === zoneId && !!serverId &&
+                    pool.some((s) => s.server_id === serverId);
+                const nextServer = keepServer
+                    ? serverId
+                    : nextZone === backendZone && backendServer
+                        ? backendServer
+                        : pool[0]?.server_id || "";
+                setServerId(nextServer);
             }
             else {
                 setZones([]);
@@ -209,6 +249,17 @@ const RouteModal = ({ closeModal }) => {
     }, [game]);
     const results = SP_REACT.useMemo(() => matchGames(games, q), [games, q]);
     const curServers = SP_REACT.useMemo(() => servers[zoneId] || [], [servers, zoneId]);
+    // 空态推荐：没选游戏、也没输入时，用已经加载在内存里的游戏库凑一份
+    // 常用游戏，绝不为了这个再发请求。官方 is_hot 只有个位数，优先用它，
+    // 不够就从库里补足。
+    const suggestions = SP_REACT.useMemo(() => {
+        const hot = games.filter((g) => g.is_hot).slice(0, 12);
+        if (hot.length >= 12)
+            return hot;
+        const seen = new Set(hot.map((g) => g.game_id));
+        const fill = games.filter((g) => !seen.has(g.game_id)).slice(0, 12 - hot.length);
+        return hot.concat(fill);
+    }, [games]);
     // 与手机 App 一致：必须选到具体服务器才能保存，不接受空 server_id
     const canSave = !!(game && zoneId && serverId);
     const saveSess = async (value) => {
@@ -230,7 +281,8 @@ const RouteModal = ({ closeModal }) => {
                 if (r.stopped && !r.restarted) {
                     toastOnce("线路已保存，但重新开启加速失败");
                 }
-                closeModal();
+                // 把后端带回的最终记录交给面板，省掉"关窗后再等 800ms 刷新"那一步
+                closeModal(r.current);
             }
             else {
                 toastOnce((r && r.message) || "保存失败");
@@ -243,6 +295,13 @@ const RouteModal = ({ closeModal }) => {
     };
     // 选中态用蓝色实心。焦点环是 Decky 用 box-shadow 画的，和内联 background
     // 不冲突，所以不设 noFocusRing，保留系统焦点提示。
+    const renderGameRow = (g) => (window.SP_REACT.createElement(DFL.Focusable, { key: g.game_id, onActivate: () => selectGame(g), onClick: () => selectGame(g), style: { padding: "8px 10px", borderRadius: "6px", background: "rgba(255,255,255,0.08)", fontSize: "13px" } }, g.game_name));
+    const selectGame = (g) => {
+        setGame(g);
+        setQ(g.game_name);
+        setZoneId("");
+        setServerId("");
+    };
     const chipStyle = (on) => ({
         padding: "6px 12px",
         borderRadius: "20px",
@@ -251,7 +310,8 @@ const RouteModal = ({ closeModal }) => {
         color: "#fff",
         cursor: "pointer",
     });
-    return (SP_JSX.jsx(DFL.ModalRoot, { closeModal: closeModal, children: SP_JSX.jsxs("div", { style: {
+    return (window.SP_REACT.createElement(DFL.ModalRoot, { closeModal: closeModal },
+        window.SP_REACT.createElement("div", { style: {
                 padding: "0 16px 16px 16px",
                 display: "flex",
                 flexDirection: "column",
@@ -259,41 +319,65 @@ const RouteModal = ({ closeModal }) => {
                 // 内容超高时允许滚动，否则手柄焦点移到下方按钮时看不到它
                 maxHeight: "72vh",
                 overflowY: "auto",
-            }, children: [SP_JSX.jsx("div", { style: { fontSize: "16px", fontWeight: 600 }, children: "\u7EBF\u8DEF\u914D\u7F6E" }), SP_JSX.jsxs(DFL.Focusable, { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", opacity: 0.8 }, children: [SP_JSX.jsx("span", { children: "sess" }), sessEditing ? (SP_JSX.jsx(DFL.Focusable, { style: { flex: 1 }, children: SP_JSX.jsx(DFL.TextField, { value: sess, onChange: (e) => setSess(e?.target?.value ?? e ?? ""), onBlur: () => {
-                                    setSessEditing(false);
-                                    saveSess(sess);
-                                } }) })) : (SP_JSX.jsx("span", { style: { flex: 1, fontFamily: "monospace" }, children: sess ? sess.slice(0, 8) + "……" + sess.slice(-4) : "未设置" })), SP_JSX.jsx(DFL.DialogButton, { style: { width: "auto", minWidth: "auto", padding: "4px 12px", fontSize: "12px" }, focusable: true, onClick: () => {
-                                if (sessEditing) {
-                                    setSessEditing(false);
-                                    saveSess(sess);
-                                }
-                                else {
-                                    setSessEditing(true);
-                                }
-                            }, children: sessEditing ? "保存" : "编辑" })] }), SP_JSX.jsx(DFL.Focusable, { children: SP_JSX.jsx(DFL.TextField, { label: "\u641C\u7D22\u6E38\u620F", value: q, onChange: (e) => {
-                            const v = e?.target?.value ?? e ?? "";
-                            setQ(v);
-                            if (game && v !== game.game_name)
-                                setGame(null);
-                        } }) }), loading ? (SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7 }, children: "\u6B63\u5728\u52A0\u8F7D\u6E38\u620F\u5E93\u2026" })) : err ? (SP_JSX.jsx("div", { style: { fontSize: "12px", color: "#ffb4b4" }, children: err })) : null, !game && q.trim() && !loading ? (SP_JSX.jsx(DFL.Focusable, { style: { maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "2px" }, children: results.length === 0 ? (SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7 }, children: "\u6CA1\u6709\u5339\u914D\u7684\u6E38\u620F" })) : (results.map((g) => (SP_JSX.jsx(DFL.Focusable, { onActivate: () => {
-                            setGame(g);
-                            setQ(g.game_name);
-                            setZoneId("");
-                            setServerId("");
+            } },
+            window.SP_REACT.createElement("div", { style: { fontSize: "16px", fontWeight: 600 } }, "\u7EBF\u8DEF\u914D\u7F6E"),
+            window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", opacity: 0.8 } },
+                window.SP_REACT.createElement("span", null, "\u624B\u673A\u7AEFsess"),
+                sessEditing ? (window.SP_REACT.createElement(DFL.Focusable, { style: { flex: 1 } },
+                    window.SP_REACT.createElement(DFL.TextField, { value: sess, onChange: (e) => setSess(e?.target?.value ?? e ?? ""), onBlur: () => {
+                            setSessEditing(false);
+                            saveSess(sess);
+                        } }))) : (window.SP_REACT.createElement("span", { style: { flex: 1, fontFamily: "monospace" } }, sess ? sess.slice(0, 8) + "……" + sess.slice(-4) : "未设置")),
+                window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "auto", minWidth: "auto", padding: "4px 12px", fontSize: "12px" }, focusable: true, onClick: () => {
+                        if (sessEditing) {
+                            setSessEditing(false);
+                            saveSess(sess);
+                        }
+                        else {
+                            setSessEditing(true);
+                        }
+                    } }, sessEditing ? "保存" : "编辑")),
+            window.SP_REACT.createElement(DFL.Focusable, null,
+                window.SP_REACT.createElement(DFL.TextField, { label: "\u641C\u7D22\u6E38\u620F", value: q, onChange: (e) => {
+                        const v = e?.target?.value ?? e ?? "";
+                        setQ(v);
+                        if (game && v !== game.game_name)
+                            setGame(null);
+                    } })),
+            routeNote ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", color: "#ffd27d" } }, routeNote)) : null,
+            loading ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } }, "\u6B63\u5728\u52A0\u8F7D\u6E38\u620F\u5E93\u2026")) : err ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", color: "#ffb4b4" } }, err)) : null,
+            !game && !loading ? (window.SP_REACT.createElement(DFL.Focusable, { style: { maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "2px" } }, q.trim() ? (results.length === 0 ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } }, "\u6CA1\u6709\u5339\u914D\u7684\u6E38\u620F")) : (results.map(renderGameRow))) : routeLoading ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } }, "\u6B63\u5728\u8BFB\u53D6\u5F53\u524D\u7EBF\u8DEF\u2026")) : (window.SP_REACT.createElement(window.SP_REACT.Fragment, null,
+                window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7, marginBottom: "4px" } }, routeErr
+                    ? "没读到当前线路（网络或 sess 可能有问题），先选一个游戏试试"
+                    : `常用游戏（共 ${games.length} 款，上面的搜索框可查全部）`),
+                suggestions.length === 0 ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } }, "\u6E38\u620F\u5E93\u4E3A\u7A7A\uFF0C\u70B9\u4E0B\u65B9\u4FDD\u5B58\u524D\u5148\u5728\u4E0A\u9762\u641C\u7D22\u6E38\u620F")) : (suggestions.map(renderGameRow)))))) : null,
+            game ? (window.SP_REACT.createElement(window.SP_REACT.Fragment, null,
+                window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } },
+                    "\u6E38\u620F\uFF1A",
+                    window.SP_REACT.createElement("b", { style: { opacity: 1 } }, game.game_name),
+                    busyZone ? " （加载分区…）" : ""),
+                busyZone && zones.length === 0 ? (window.SP_REACT.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px", opacity: 0.6 } },
+                    window.SP_REACT.createElement("div", { style: { fontSize: "12px" } }, "\u7EBF\u8DEF\u8BFB\u53D6\u4E2D\uFF0C\u8BF7\u7A0D\u5019\u2026"),
+                    [0, 1, 2].map((i) => (window.SP_REACT.createElement("div", { key: i, style: { height: "18px", borderRadius: "6px", background: "rgba(255,255,255,0.12)", width: `${78 - i * 12}%` } }))))) : null,
+                zones.length > 0 ? (window.SP_REACT.createElement("div", null,
+                    window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7, marginBottom: "6px" } }, "\u5206\u533A"),
+                    window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, zones.map((z) => (window.SP_REACT.createElement(DFL.Focusable, { key: z.zone_id, onActivate: () => {
+                            setZoneId(z.zone_id);
+                            // 选完分区立即选中该分区第一个服务器，避免出现"分区已选
+                            // 但服务器为空"的中间态（后端也不接受空服务器）
+                            setServerId((servers[z.zone_id] || [])[0]?.server_id || "");
                         }, onClick: () => {
-                            setGame(g);
-                            setQ(g.game_name);
-                            setZoneId("");
-                            setServerId("");
-                        }, style: { padding: "8px 10px", borderRadius: "6px", background: "rgba(255,255,255,0.08)", fontSize: "13px" }, children: g.game_name }, g.game_id)))) })) : null, game ? (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { style: { fontSize: "12px", opacity: 0.7 }, children: ["\u6E38\u620F\uFF1A", SP_JSX.jsx("b", { style: { opacity: 1 }, children: game.game_name }), busyZone ? " （加载分区…）" : ""] }), zones.length > 0 ? (SP_JSX.jsxs("div", { children: [SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7, marginBottom: "6px" }, children: "\u5206\u533A" }), SP_JSX.jsx(DFL.Focusable, { style: { display: "flex", flexWrap: "wrap", gap: "8px" }, children: zones.map((z) => (SP_JSX.jsx(DFL.Focusable, { onActivate: () => {
-                                            setZoneId(z.zone_id);
-                                            // 选完分区立即选中该分区第一个服务器，避免出现"分区已选
-                                            // 但服务器为空"的中间态（后端也不接受空服务器）
-                                            setServerId((servers[z.zone_id] || [])[0]?.server_id || "");
-                                        }, onClick: () => {
-                                            setZoneId(z.zone_id);
-                                            setServerId((servers[z.zone_id] || [])[0]?.server_id || "");
-                                        }, style: chipStyle(zoneId === z.zone_id), children: z.zone_name }, z.zone_id))) })] })) : null, zoneId && curServers.length > 0 ? (SP_JSX.jsxs("div", { children: [SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7, marginBottom: "6px" }, children: "\u670D\u52A1\u5668" }), SP_JSX.jsx(DFL.Focusable, { style: { display: "flex", flexWrap: "wrap", gap: "8px" }, children: curServers.map((s) => (SP_JSX.jsx(DFL.Focusable, { onActivate: () => setServerId(s.server_id), onClick: () => setServerId(s.server_id), style: chipStyle(serverId === s.server_id), children: s.server_name }, s.server_id))) })] })) : null, zoneId && curServers.length === 0 && !busyZone ? (SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7 }, children: "\u8BE5\u5206\u533A\u6CA1\u6709\u53EF\u9009\u670D\u52A1\u5668\uFF0C\u6362\u4E2A\u5206\u533A\u6216\u6E38\u620F" })) : null] })) : null, SP_JSX.jsxs(DFL.Focusable, { style: { display: "flex", gap: "10px", justifyContent: "flex-end", marginTop: "4px" }, children: [SP_JSX.jsx(DFL.DialogButton, { style: { width: "100px" }, focusable: true, onClick: closeModal, children: "\u53D6\u6D88" }), SP_JSX.jsx(DFL.DialogButton, { style: { width: "100px" }, focusable: true, disabled: !canSave || saving, onClick: doSave, children: saving ? "保存中…" : "保存" })] })] }) }));
+                            setZoneId(z.zone_id);
+                            setServerId((servers[z.zone_id] || [])[0]?.server_id || "");
+                        }, style: chipStyle(zoneId === z.zone_id) }, z.zone_name)))))) : null,
+                zoneId && curServers.length > 0 ? (window.SP_REACT.createElement("div", null,
+                    window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7, marginBottom: "6px" } }, "\u670D\u52A1\u5668"),
+                    window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", flexWrap: "wrap", gap: "8px" } }, curServers.map((s) => (window.SP_REACT.createElement(DFL.Focusable, { key: s.server_id, onActivate: () => setServerId(s.server_id), onClick: () => setServerId(s.server_id), style: chipStyle(serverId === s.server_id) }, s.server_name)))))) : null,
+                zoneId && curServers.length === 0 && !busyZone ? (window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7 } }, "\u8BE5\u5206\u533A\u6CA1\u6709\u53EF\u9009\u670D\u52A1\u5668\uFF0C\u6362\u4E2A\u5206\u533A\u6216\u6E38\u620F")) : null)) : null,
+            window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", gap: "10px", justifyContent: "flex-end", marginTop: "4px" } },
+                window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "100px" }, focusable: true, onClick: () => closeModal() }, "\u53D6\u6D88"),
+                busyZone && zones.length === 0 ? (window.SP_REACT.createElement("div", { style: { alignSelf: "center", fontSize: "11px", opacity: 0.6 } }, "\u5206\u533A\u52A0\u8F7D\u4E2D")) : null,
+                window.SP_REACT.createElement(DFL.DialogButton, { style: { width: "100px" }, focusable: true, disabled: !canSave || saving, onClick: doSave }, saving ? "保存中…" : "保存")))));
 };
 // ---------------- 主面板 ----------------
 const UUContent = () => {
@@ -359,7 +443,15 @@ const UUContent = () => {
         try {
             const getCur = callable("get_current_route");
             const r = await getCur();
-            setCurrent((r && r.current) || {});
+            const c = (r && r.current) || {};
+            if (c.game_id) {
+                // 带 stale 标记：数据是旧快照时，面板文案要说明，而不是装作最新
+                setCurrent({ ...c, stale: !!(r && r.stale) });
+            }
+            else {
+                // 一条来源都没有才清空；读失败但本地有记录时后端会带回来，不会走到这里
+                setCurrent({});
+            }
         }
         catch (e) {
             console.error(e);
@@ -410,7 +502,7 @@ const UUContent = () => {
                 }
                 if (errKind === "sess") {
                     // sess 过期直接送进配置页
-                    const sm = DFL.showModal(SP_JSX.jsx(RouteModal, { closeModal: () => sm.Close() }));
+                    const sm = DFL.showModal(window.SP_REACT.createElement(RouteModal, { closeModal: () => sm.Close() }));
                 }
             }
             else {
@@ -421,7 +513,8 @@ const UUContent = () => {
                 if (actual !== turnOn) {
                     toastOnce(turnOn ? "开启失败，隧道未建立" : "停止未生效，隧道仍在");
                 }
-                setTimeout(fetchCurrent, 1500);
+                // 启停已经把线路快照写进本地，直接重读即可，不用再等云端。
+                fetchCurrent();
             }
         }
         catch (e) {
@@ -445,23 +538,46 @@ const UUContent = () => {
         }
     };
     const openRoute = () => {
-        const modal = DFL.showModal(SP_JSX.jsx(RouteModal, { closeModal: () => {
+        const modal = DFL.showModal(window.SP_REACT.createElement(RouteModal, { closeModal: (saved) => {
                 modal.Close();
-                setTimeout(fetchCurrent, 800);
+                if (saved && saved.game_id) {
+                    // 保存成功时后端把最终记录随返回值带回来了，直接用，不再等 800ms
+                    // 去二次请求。云端记录落库有延迟，那 800ms 原本就是在赌这个。
+                    setCurrent(saved);
+                }
+                else {
+                    // 未保存就关：立刻刷新一次，看看这段期间线路有没有被别人改过
+                    fetchCurrent();
+                }
             } }));
     };
     const line = lineOf(current);
-    return (SP_JSX.jsx(SP_JSX.Fragment, { children: SP_JSX.jsxs(DFL.PanelSection, { title: "UU \u4E91\u7AEF\u52A0\u901F", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs(DFL.Focusable, { onClick: openRoute, onActivate: openRoute, style: {
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            padding: "10px 12px",
-                            borderRadius: "8px",
-                            background: "rgba(255,255,255,0.1)",
-                            cursor: "pointer",
-                        }, children: [SP_JSX.jsxs("div", { style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0 }, children: [SP_JSX.jsx("div", { style: { fontSize: "14px", fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }, children: current.game_name || "未选择游戏" }), SP_JSX.jsx("div", { style: { fontSize: "12px", opacity: 0.7, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }, children: line || (current.game_id ? "自动匹配" : "点击选择游戏与线路") })] }), SP_JSX.jsx("div", { style: { fontSize: "18px", opacity: 0.5, marginLeft: "8px" }, children: "\u203A" })] }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: busy ? "处理中..." : "加速开关", description: realTextState ? "已连接 (TUN 虚拟网卡活跃)" : "未连接", checked: uiToggleState, onChange: (v) => toggleAcc(!!v) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "\u72B6\u6001\u901A\u77E5", description: monitorEnabled
-                            ? "已开启 (加速启停时弹通知)"
-                            : "已关闭 (仍会跟踪状态，只是不弹通知)", checked: monitorEnabled, onChange: handleMonitorToggle }) })] }) }));
+    // 面板第二行三态：本地记录的线路 > 已选游戏未选线路 > 占位。
+    // 线路完全来自本地快照，不再显示"云端实况节点"——那需要额外联网，
+    // 而这里的原则是界面不主动查云端。
+    const routeSub = line || (current.game_id ? "自动匹配" : "点击选择游戏与线路");
+    return (window.SP_REACT.createElement(window.SP_REACT.Fragment, null,
+        window.SP_REACT.createElement(DFL.PanelSection, { title: "UU \u4E91\u7AEF\u52A0\u901F" },
+            window.SP_REACT.createElement(DFL.PanelSectionRow, null,
+                window.SP_REACT.createElement(DFL.Focusable, { onClick: openRoute, onActivate: openRoute, style: {
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        padding: "10px 12px",
+                        borderRadius: "8px",
+                        background: "rgba(255,255,255,0.1)",
+                        cursor: "pointer",
+                    } },
+                    window.SP_REACT.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0 } },
+                        window.SP_REACT.createElement("div", { style: { fontSize: "14px", fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, current.game_name || "未选择游戏"),
+                        window.SP_REACT.createElement("div", { style: { fontSize: "12px", opacity: 0.7, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, routeSub)),
+                    window.SP_REACT.createElement("div", { style: { fontSize: "18px", opacity: 0.5, marginLeft: "8px" } }, "\u203A"))),
+            window.SP_REACT.createElement(DFL.PanelSectionRow, null,
+                window.SP_REACT.createElement(DFL.ToggleField, { label: busy ? "处理中..." : "加速开关", description: realTextState ? "已连接 (TUN 虚拟网卡活跃)" : "未连接", checked: uiToggleState, onChange: (v) => toggleAcc(!!v) })),
+            window.SP_REACT.createElement(DFL.PanelSectionRow, null,
+                window.SP_REACT.createElement(DFL.ToggleField, { label: "\u72B6\u6001\u901A\u77E5", description: monitorEnabled
+                        ? "已开启 (加速启停时弹通知)"
+                        : "已关闭 (仍会跟踪状态，只是不弹通知)", checked: monitorEnabled, onChange: handleMonitorToggle })))));
 };
 var index = DFL.definePlugin((serverApi) => {
     console.log("🔥 AreUOK: 插件环境初始化");
@@ -488,9 +604,10 @@ var index = DFL.definePlugin((serverApi) => {
     const setBackendStatus = callable("set_monitor_enabled");
     setBackendStatus(initialEnabled === "true").catch(console.error);
     return {
-        title: SP_JSX.jsx("div", { className: DFL.staticClasses.Title, children: "ARE U OK" }),
-        content: (SP_JSX.jsx(SP_JSX.Fragment, { children: SP_JSX.jsx(UUContent, {}) })),
-        icon: SP_JSX.jsx(FaBolt, {}),
+        title: window.SP_REACT.createElement("div", { className: DFL.staticClasses.Title }, "ARE U OK"),
+        content: (window.SP_REACT.createElement(window.SP_REACT.Fragment, null,
+            window.SP_REACT.createElement(UUContent, null))),
+        icon: window.SP_REACT.createElement(FaBolt, null),
         onDismount() {
             removeEventListener("uu_status_change", globalListener);
         },

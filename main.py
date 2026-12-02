@@ -1,13 +1,22 @@
 import decky
-import subprocess
 import asyncio
 import gzip
 import json
 import os
 import socket
 import ssl
+import subprocess
+import sys
 import time
 import urllib.request
+
+# Decky 按文件路径加载 main.py，不会把插件目录放进 sys.path，所以同目录下的
+# gamelist.py 直接 import 会 ModuleNotFoundError。这里显式补上自己的目录。
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+
+from gamelist import Gamelist  # noqa: E402
 
 UU_API = "https://mptcp-router.uu.163.com"
 CONFIG_NAME = "config.json"
@@ -34,13 +43,25 @@ class Plugin:
         self.monitor_enabled = bool(self._read_config().get("notify_enabled", True))
         self.is_booted = False  # 标记是否已经经历过首次开机启动
 
-        # 游戏库内存缓存：{"games": [...], "zones": {...}, "servers": {...}}
-        self._gamelist = None
+        # 游戏库缓存（磁盘 + 内存）与刷新锁
+        self._gl = Gamelist(decky.DECKY_PLUGIN_SETTINGS_DIR, decky.logger)
         self._gamelist_lock = asyncio.Lock()
         self._gamelist_refreshing = False
 
+        # 上一次拿到的本机 deviceinfo，供云端读设备表超时时兜底复用。
+        self._last_device = None
+
+        # 云端状态快照：last_game（线路）与 acc_status（是否在加速）都落在
+        # config.json 里。界面一律读本地，只有后台启动（_main / 唤醒）才联网
+        # 校正一次，见 _sync_from_cloud。
+        self._acc_status = self._read_config().get("acc_status", "")
+
         # 休眠唤醒监听常驻
         self.sleep_watch_task = asyncio.create_task(self._watch_sleep_events())
+
+        # 后台启动校正：开机/重启插件时拉一次云端，把可能被手机 App 改过的
+        # 线路与加速状态落回本地。失败静默，绝不阻塞界面。
+        asyncio.create_task(self._sync_from_cloud())
 
         # 隧道状态监听常驻：它是"断线自动把开关打回关"的唯一来源。
         # 后端自己拉起，不依赖前端先跑一轮。
@@ -54,81 +75,7 @@ class Plugin:
         return os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, CONFIG_NAME)
 
     # ---------------- 游戏库（gamelist）----------------
-
-    def _gamelist_path(self):
-        return os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, GAMELIST_NAME)
-
-    def _write_gamelist_file(self, raw: bytes):
-        os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
-        tmp = self._gamelist_path() + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(raw)
-        os.replace(tmp, self._gamelist_path())
-
-    def _load_gamelist_file(self):
-        """返回 (原始 gzip 字节, mtime)，没有缓存返回 (None, 0)。"""
-        path = self._gamelist_path()
-        try:
-            mtime = os.path.getmtime(path)
-            with open(path, "rb") as f:
-                return f.read(), mtime
-        except Exception:
-            return None, 0
-
-    @staticmethod
-    def _parse_gamelist(obj: dict):
-        """把原始响应压成三张扁平表，顺手按 game_id 去重。
-
-        原始 2376 条里有 3 条在两个分组重复出现（HOT_GAME 和字母组），
-        去重后正好 2373 条，与 zonelist 的 key 数一致。
-        """
-        games = {}
-        # 结构是 gamelist.steam_deck.{'#','A'...,'HOT_GAME'} -> [游戏对象]
-        gl = obj.get("gamelist") or {}
-        groups = gl.get("steam_deck")
-        if not isinstance(groups, dict):
-            # 兼容其它平台名：取第一个看起来是"分组字典"的值
-            groups = {}
-            for v in gl.values():
-                if isinstance(v, dict):
-                    groups = v
-                    break
-        for arr in groups.values():
-            if not isinstance(arr, list):
-                continue
-            for it in arr:
-                if not isinstance(it, dict):
-                    continue
-                gid = it.get("game_id")
-                if not gid or gid in games:
-                    continue
-                games[gid] = {
-                    "game_id": gid,
-                    "game_name": it.get("game_name") or "",
-                    "aliases": it.get("search_string") or "",
-                    "icon": it.get("icon_url") or "",
-                }
-        return {
-            "games": sorted(games.values(), key=lambda g: (g["game_name"], g["game_id"])),
-            "zones": obj.get("zonelist") or {},
-            "servers": obj.get("serverlist") or {},
-        }
-
-    def _ensure_gamelist_memory(self):
-        if self._gamelist is not None:
-            return self._gamelist
-        raw, _ = self._load_gamelist_file()
-        if not raw:
-            return None
-        try:
-            self._gamelist = self._parse_gamelist(
-                json.loads(self._decompress(raw))
-            )
-            decky.logger.info(f"游戏库缓存命中: {len(self._gamelist['games'])} 条")
-        except Exception as e:
-            decky.logger.error(f"游戏库缓存损坏: {e}")
-            return None
-        return self._gamelist
+    # 磁盘读写与解析都在 gamelist.py；这里只保留"下载"和"什么时候刷新"。
 
     def _download_gamelist(self):
         """同步下载 gzip 原始字节。失败返回 None，绝不覆盖旧缓存。"""
@@ -152,7 +99,7 @@ class Plugin:
 
         try:
             raw = run()
-            # 上面请求的是 gzip 编码；万一服务器回明文，这里补一层压缩
+            # 请求的是 gzip；万一服务器回明文，这里补一层压缩再落盘
             if not raw.startswith(b"\x1f\x8b"):
                 raw = gzip.compress(raw, 6)
             return raw
@@ -160,31 +107,21 @@ class Plugin:
             decky.logger.error(f"拉取游戏库失败: {e}")
             return None
 
-    @staticmethod
-    def _decompress(raw: bytes) -> bytes:
-        """服务器可能无视 Accept-Encoding 直接回明文，两种都要认。"""
-        if raw[:2] == b"\x1f\x8b":
-            return gzip.decompress(raw)
-        return raw
-
     async def _refresh_gamelist(self, force=False):
-        """拉取并落盘。已有缓存且未过期时不做任何事。"""
+        """拉取并落盘。已有缓存且未过期时什么都不做。"""
         async with self._gamelist_lock:
             if self._gamelist_refreshing:
                 return False
-            raw, mtime = self._load_gamelist_file()
-            if not force and raw and (time.time() - mtime) < GAMELIST_TTL:
+            if not force and not self._gl.is_stale():
                 return True
             self._gamelist_refreshing = True
             try:
                 fresh = await asyncio.to_thread(self._download_gamelist)
                 if not fresh:
                     return False
-                data = self._parse_gamelist(json.loads(self._decompress(fresh)))
-                if not data["games"]:
+                data = self._gl.refresh(fresh)
+                if not data:
                     return False
-                await asyncio.to_thread(self._write_gamelist_file, fresh)
-                self._gamelist = data
                 decky.logger.info(f"游戏库已刷新: {len(data['games'])} 条")
                 return True
             except Exception as e:
@@ -193,9 +130,16 @@ class Plugin:
             finally:
                 self._gamelist_refreshing = False
 
+    # --- 以下三个保留旧名字，内部转发到 gamelist.Gamelist ---
+
+    def _ensure_gamelist_memory(self):
+        return self._gl.memory()
+
     def _gamelist_is_stale(self):
-        _, mtime = self._load_gamelist_file()
-        return (time.time() - mtime) >= GAMELIST_TTL
+        return self._gl.is_stale()
+
+    def _parse_gamelist(self, obj):
+        return Gamelist.parse(obj)
 
     def _read_config(self):
         try:
@@ -264,7 +208,11 @@ class Plugin:
             return mac, ip
         return asyncio.to_thread(run)
 
-    async def _uu_request(self, path: str, payload: dict = None, method: str = "POST"):
+    async def _uu_request(self, path: str, payload: dict = None, method: str = "POST",
+                          timeout: int = 15):
+        """timeout 可调：面板首屏拼数据时用的 acc-detail 必须比常规接口更短，
+        否则慢网下整块面板都要陪它等满 15 秒。
+        """
         sess = self._clean_sess(self._read_config().get("sess", ""))
         if not sess:
             return {"ok": False, "message": "请先填入 sess"}
@@ -285,7 +233,7 @@ class Plugin:
                 method=method,
             )
             try:
-                with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception as e:
                 return {"status": "error", "message": str(e)}
@@ -327,6 +275,7 @@ class Plugin:
         if force_acced is not None:
             payload["acced"] = force_acced
         self.last_device = payload
+        self._last_device = dict(pick)
         return payload, None
 
     @classmethod
@@ -375,6 +324,70 @@ class Plugin:
         self._write_config(cfg)
         return {"ok": True}
 
+    # ---------------- 本地状态快照（界面唯一数据源）----------------
+
+    @staticmethod
+    def _last_game_from(rec: dict) -> dict:
+        """把云端记录压成 last_game。必须带 zone_id / server_id：
+        弹窗要靠它们做"打开即预选"，只存名字的话断网就选不中任何一项。
+        """
+        return {
+            "game_id": rec.get("game_id", ""),
+            "game_name": rec.get("game_name", ""),
+            "zone_id": rec.get("zone_id", ""),
+            "zone_name": rec.get("zone_name", ""),
+            "server_id": rec.get("server_id", ""),
+            "server_name": rec.get("server_name", ""),
+        }
+
+    def _save_last_game(self, rec: dict):
+        """写线路快照。rec 里没有 game_id 时什么都不做。"""
+        if not rec or not rec.get("game_id"):
+            return
+        cfg = self._read_config()
+        cfg["last_game"] = self._last_game_from(rec)
+        self._write_config(cfg)
+
+    def _set_acc_status(self, status: str):
+        """缓存"是否在加速"。界面读它，避免每次都去问云端。"""
+        self._acc_status = status or ""
+        cfg = self._read_config()
+        cfg["acc_status"] = self._acc_status
+        self._write_config(cfg)
+
+    async def _sync_from_cloud(self) -> bool:
+        """后台校正：拉一次云端，把线路与加速状态写回本地。
+
+        只在两种地方调用：插件启动（_main）与系统唤醒。界面上任何操作都不
+        走这里——读一律读本地，写有自己的路径。失败静默返回 False。
+        """
+        try:
+            _, rec, _, device = await asyncio.wait_for(self._get_device_setting(), 8)
+        except Exception as e:
+            decky.logger.error(f"启动校正失败（读设备表）: {e}")
+            return False
+        if device is not None:
+            self._last_device = dict(device)
+        if rec and rec.get("game_id"):
+            self._save_last_game(rec)
+        if device is not None:
+            try:
+                st = await asyncio.wait_for(
+                    self._uu_request("/api/acc", {"deviceinfo": device, "readonly": True},
+                                     timeout=5),
+                    8,
+                )
+            except Exception as e:
+                decky.logger.error(f"启动校正失败（读加速状态）: {e}")
+                st = None
+            if isinstance(st, dict) and st.get("status"):
+                self._set_acc_status(st.get("status"))
+        decky.logger.info(
+            f"启动校正完成: 加速状态={self._acc_status} "
+            f"线路={(self._read_config().get('last_game') or {}).get('server_name', '')}"
+        )
+        return True
+
     async def uu_start(self, remember: bool = True):
         device, err = await self._device_payload(force_acced=False)
         if err is not None:
@@ -383,20 +396,14 @@ class Plugin:
         decky.logger.info(f"uu_start 云端返回: {result}")
         status = result.get("status", "")
         if status in ("acced", "ok"):
+            self._set_acc_status("acced")
             # 记下这次实际加速的游戏，供面板与离线显示。
             # 写线路失败后的回滚调用传 remember=False，避免把没写成功的线路记成"上次加速"。
             if remember:
                 try:
                     _, rec, _, _ = await self._get_device_setting()
                     if rec and rec.get("game_id"):
-                        cfg = self._read_config()
-                        cfg["last_game"] = {
-                            "game_id": rec.get("game_id", ""),
-                            "game_name": rec.get("game_name", ""),
-                            "zone_name": rec.get("zone_name", ""),
-                            "server_name": rec.get("server_name", ""),
-                        }
-                        self._write_config(cfg)
+                        self._save_last_game(rec)
                 except Exception as e:
                     decky.logger.error(f"记录上次游戏失败: {e}")
             return {"ok": True, "message": "加速已开启（" + status + "）"}
@@ -412,6 +419,7 @@ class Plugin:
         decky.logger.info(f"uu_stop 云端返回: {result}")
         status = result.get("status", "")
         if status in ("ok", "stopped", "acced", "not_acced"):
+            self._set_acc_status("noacc")
             return {"ok": True, "message": "已停止（" + str(status) + "）"}
         if status == "invalid_sess":
             return {"ok": False, "message": "sess 已过期，请从手机 App 重新获取"}
@@ -438,6 +446,8 @@ class Plugin:
             return None, None, None, None
         whole = ((listing.get("game_mode_setting") or {}).get("device_setting") or {})
         device = self._pick_device(listing)
+        if device is not None:
+            self._last_device = dict(device)
         mac = ((device or {}).get("mac") or "").lower()
         key = None
         if mac:
@@ -474,6 +484,10 @@ class Plugin:
     async def get_routes(self, game_id: str = ""):
         """某个游戏下的分区与服务器，以及本机当前选中的线路。
 
+        纯本地：分区表来自 gamelist 缓存，当前线路来自 config.json 的
+        last_game，加速状态来自 _acc_status。整个过程不发网络请求。
+        云端只在后台启动（_sync_from_cloud）时校正一次。
+
         返回 {"ok", "zones":[{zone_id, zone_name}],
                "servers":{zone_id:[{server_id, server_name}]},
                "current":{game_id, game_name, zone_id, zone_name,
@@ -481,64 +495,281 @@ class Plugin:
         """
         data = self._ensure_gamelist_memory()
         if data is None:
+            # 只有本地确实没有缓存时才联网拉一次，这是唯一允许的例外
             await self._refresh_gamelist(force=True)
             data = self._ensure_gamelist_memory()
         if data is None:
             return {"ok": False, "zones": [], "servers": {}, "current": {},
                     "message": "游戏库不可用"}
+        if self._gamelist_is_stale() and not self._gamelist_refreshing:
+            # 过期不阻塞：先用旧表返回，后台刷新
+            asyncio.create_task(self._refresh_gamelist())
 
-        key, rec, _, _ = await self._get_device_setting()
-        if game_id:
-            gid = game_id
-        else:
-            gid = (rec or {}).get("game_id", "")
+        last = self._read_config().get("last_game") or {}
+        gid = game_id or last.get("game_id", "")
 
-        zones = list(data["zones"].get(gid) or [])
-        servers = {}
-        for z in zones:
-            servers[z["zone_id"]] = list(data["servers"].get(z["zone_id"]) or [])
+        def tables(data):
+            zones = list(data["zones"].get(gid) or [])
+            servers = {
+                z["zone_id"]: list(data["servers"].get(z["zone_id"]) or [])
+                for z in zones
+            }
+            return zones, servers
+
+        zones, servers = tables(data)
+        target = last if last.get("game_id") == gid else {}
+        zone_id, server_id, picked = self._pick_selectable(target, zones, servers)
+
+        # 记录里的线路在本地列表里对不上（或这个游戏本地压根没数据）→ 拉一次
+        # 新列表再匹配，因为大概率是游戏库过期、上游删了节点或新增了线路。
+        # 整个过程只做一次，避免失败时反复打网络。
+        if picked != "saved" and self._needs_fresh_gamelist(target, zones):
+            decky.logger.info("本地线路对不上，拉取新游戏库后重试匹配")
+            if await self._refresh_gamelist(force=True):
+                fresh = self._ensure_gamelist_memory()
+                if fresh:
+                    data = fresh
+                    zones, servers = tables(data)
+                    zone_id, server_id, picked = self._pick_selectable(target, zones, servers)
+
+        # 重试后依然对不上：断开当前连接，并落到新列表里的一条合法线路。
+        # 前提是"确实有一条旧记录、且它匹配不上"——没有记录（首次使用、
+        # 换到没选过的游戏）不算对不上，绝不能因此把正在进行的加速断掉。
+        had_record = bool(target.get("zone_id") or target.get("server_id"))
+        disconnected = False
+        if (had_record and picked == "first"
+                and self._acc_status in ("acced", "starting")):
+            decky.logger.info("新游戏库仍匹配不上原线路，断开加速并改用新线路")
+            try:
+                await self.uu_stop()
+                disconnected = True
+            except Exception as e:
+                decky.logger.error(f"断开加速失败: {e}")
+                disconnected = False
 
         names = {g["game_id"]: g["game_name"] for g in data["games"]}
+        zone_name = next((z["zone_name"] for z in zones if z["zone_id"] == zone_id), "")
+        server_name = next(
+            (s["server_name"] for s in servers.get(zone_id, []) if s["server_id"] == server_id),
+            "",
+        )
         current = {
             "game_id": gid,
-            "game_name": (rec or {}).get("game_name") or names.get(gid, ""),
-            "zone_id": (rec or {}).get("zone_id", ""),
-            "zone_name": (rec or {}).get("zone_name", ""),
-            "server_id": (rec or {}).get("server_id", ""),
-            "server_name": (rec or {}).get("server_name", ""),
-            "acc_mode": (rec or {}).get("acc_mode", "game"),
-            "acc_status": "",
+            "game_name": (last.get("game_name") if last.get("game_id") == gid else "") or names.get(gid, ""),
+            "zone_id": zone_id,
+            "zone_name": zone_name,
+            "server_id": server_id,
+            "server_name": server_name,
+            "acc_mode": "game",
+            "acc_status": self._acc_status,
+            "picked": picked,
         }
-        device, _err = await self._device_payload()
-        if device is not None:
-            st = await self._uu_request("/api/acc", {"deviceinfo": device, "readonly": True})
-            current["acc_status"] = (st or {}).get("status", "")
+        if disconnected:
+            current["disconnected"] = True
+            current["reason"] = "原线路已不可用，已断开连接，已选中新线路（保存即可切换）"
+        elif picked == "zone_fallback":
+            current["reason"] = "原服务器已不可用，已改选同分区下的第一个服务器"
         return {"ok": True, "game_id": gid, "zones": zones,
                 "servers": servers, "current": current}
 
-    async def get_current_route(self):
-        """面板顶部用：当前游戏名、分区、服务器，不拉游戏库。
+    @staticmethod
+    def _needs_fresh_gamelist(target: dict, zones: list) -> bool:
+        """判断"本地列表和上次记录的线路对不上"是否需要重拉游戏库。
 
-        云端拿不到时退回本地 last_game，保证离线/sess 过期时也有东西显示。
+        只有"确实有一条记录、但它在本地列表里找不到"才值得联网：
+          - 记录里的分区不在本地分区表里（上游可能改了分区）
+          - 记录里没有分区但只有服务器名，且本地查不到这个游戏
+        没有记录（全新用户、换到没选过的游戏）不算对不上：直接选第一组即可，
+        此时重拉纯属浪费。
+        服务器一级对不上（zone 在、server 没了）也不重拉：服务器条目在各分区
+        之间大量重复，重拉大概率也找不到，直接在该分区里退一条更快。
         """
-        key, rec, _, _ = await self._get_device_setting()
+        t = target or {}
+        if not (t.get("zone_id") or t.get("server_id") or t.get("game_id")):
+            return False
+        if not zones:
+            return True
+        last_zone = t.get("zone_id", "")
+        return bool(last_zone) and last_zone not in {z["zone_id"] for z in zones}
+
+    def _pick_selectable(self, last: dict, zones: list, servers: dict):
+        """在"上次记录"和"该游戏可用线路"之间挑一条真正可保存的线路。
+
+        优先级：
+          1. last_game 的 zone_id/server_id 都还在 → 原样沿用（saved）
+          2. zone 还在、但 server 没了 → 该分区的第一条服务器（zone_fallback）
+          3. 其余情况（没记录 / 分区被上游删了）→ 第一个分区的第一条服务器
+             （first）
+
+        返回 (zone_id, server_id, 来源)。zones/servers 为空时返回 ("", "", "")，
+        调用方据此知道这个游戏确实没有可选线路。
+        """
+        have_zone = {z["zone_id"] for z in zones}
+
+        last_zone = (last or {}).get("zone_id", "")
+        last_server = (last or {}).get("server_id", "")
+        if last_zone in have_zone:
+            pool = servers.get(last_zone) or []
+            if any(s["server_id"] == last_server for s in pool):
+                return last_zone, last_server, "saved"
+            if pool:
+                return last_zone, pool[0]["server_id"], "zone_fallback"
+
+        for z in zones:
+            zid = z["zone_id"]
+            pool = servers.get(zid) or []
+            if pool:
+                return zid, pool[0]["server_id"], "first"
+        return "", "", ""
+
+    def _lookup_server(self, server_id: str):
+        """server_id → (zone_id, zone_name, server_name)，查不到给空串。
+
+        纯本地查已缓存的内存结构，不发请求：/api/acc-detail 只给 server_id，
+        分区名和服务器名得自己补。游戏库还没缓存时返回全空，不影响主流程。
+        """
+        server_id = (server_id or "").strip()
+        if not server_id:
+            return "", "", ""
+        data = self._ensure_gamelist_memory()
+        if not data:
+            return "", "", ""
+        servers = data.get("servers") or {}
+        zones_by_game = data.get("zones") or {}
+
+        # 第一遍：直接命中"服务器表自身的 key 就是 zone_id"那种（zone 用 zone_id 查）。
+        for key, arr in servers.items():
+            if any(s.get("server_id") == server_id for s in arr or []):
+                zone_name = self._zone_name(zones_by_game, key)
+                return key, zone_name, self._server_name(arr, server_id)
+
+        # 第二遍：服务器表按 game_id 分组（真实 gamelist 就是这种，如
+        # "5eba058c04c2157469d79907"），key 不是 zone_id，得去该游戏的
+        # zonelist 里逐个 zone 查。两条路径都留着，兼容两种表结构。
+        norm = server_id.lower()
+        for game_id, arr in servers.items():
+            hit = None
+            for s in arr or []:
+                sid = str(s.get("server_id") or "").strip().lower()
+                if sid and sid == norm:
+                    hit = s
+                    break
+            if hit is None:
+                continue
+            for z in zones_by_game.get(game_id, []) or []:
+                zone_id = z.get("zone_id", "")
+                if not zone_id:
+                    continue
+                pool = servers.get(zone_id) or []
+                if any(str(s.get("server_id") or "").strip().lower() == norm
+                       for s in pool):
+                    return zone_id, z.get("zone_name", ""), (hit.get("server_name") or "")
+            return "", "", (hit.get("server_name") or "")
+        return "", "", ""
+
+    @staticmethod
+    def _zone_name(zones_by_game, zone_id):
+        for zs in zones_by_game.values():
+            for z in zs or []:
+                if z.get("zone_id") == zone_id:
+                    return z.get("zone_name", "")
+        return ""
+
+    @staticmethod
+    def _server_name(arr, server_id):
+        for s in arr or []:
+            if s.get("server_id") == server_id:
+                return s.get("server_name", "")
+        return ""
+
+    def _lookup_server_by_name(self, server_name: str, game_id: str = ""):
+        """服务器名 → (zone_id, server_id)。只用于兼容没存 id 的老 last_game。
+
+        必须在指定游戏的分区范围内找：服务器名在全局大量重名（"韩国"就有
+        27 个不同游戏下的同一条），全局搜索会随机命中别的游戏的服务器，
+        把线路指错。查不到就返回 None，宁可不预选也不预选错。
+        """
+        name = (server_name or "").strip()
+        if not name:
+            return None
+        data = self._ensure_gamelist_memory()
+        if not data:
+            return None
+        servers = data.get("servers") or {}
+        zones_by_game = data.get("zones") or {}
+
+        if game_id and game_id in zones_by_game:
+            for z in zones_by_game.get(game_id, []) or []:
+                zone_id = z.get("zone_id", "")
+                for s in servers.get(zone_id) or []:
+                    if (s.get("server_name") or "").strip() == name:
+                        return zone_id, s.get("server_id", "")
+            return None
+        return None
+
+    async def get_current_route(self):
+        """面板顶部与线路弹窗共用的数据源：当前游戏、分区、服务器。
+
+        纯本地：读 config.json 的 last_game + gamelist 缓存 + _acc_status，
+        不发任何网络请求。云端只会在后台启动时把数据校正进本地。
+
+        线路的选取与 get_routes 共用 _pick_selectable，保证返回的
+        zone/server 一定在当前游戏的可选范围内：记录失效就退回第一条可用
+        线路，而不是返回一条点保存才报错、或者干脆留空的线路。
+
+        返回 {"ok", "current":{..., "acc_status", "picked", "reason"?}}
+        """
         last = self._read_config().get("last_game") or {}
-        if not key or rec is None:
-            if last.get("game_id"):
-                return {"ok": True, "current": dict(last, offline=True)}
-            return {"ok": False, "current": {}}
-        current = {
-            "game_id": rec.get("game_id", ""),
-            "game_name": rec.get("game_name", ""),
-            "zone_id": rec.get("zone_id", ""),
-            "zone_name": rec.get("zone_name", ""),
-            "server_id": rec.get("server_id", ""),
-            "server_name": rec.get("server_name", ""),
-            "acc_mode": rec.get("acc_mode", "game"),
-        }
-        if not current["game_name"] and last.get("game_id") == current["game_id"]:
-            current["game_name"] = last.get("game_name", "")
-        return {"ok": True, "current": current}
+        if not last.get("game_id"):
+            return {"ok": False, "current": {}, "stale": False}
+
+        gid = last["game_id"]
+        data = self._ensure_gamelist_memory()
+        current = dict(last)
+        current["game_id"] = gid
+        current["acc_mode"] = "game"
+        current["acc_status"] = self._acc_status
+
+        def tables(data):
+            zs = list((data.get("zones") or {}).get(gid) or [])
+            return zs, {
+                z["zone_id"]: list((data.get("servers") or {}).get(z["zone_id"]) or [])
+                for z in zs
+            }
+
+        zones, servers = tables(data) if data else ([], {})
+        target = last if last.get("game_id") == gid else {}
+        picked = ""
+        if data:
+            zone_id, server_id, picked = self._pick_selectable(target, zones, servers)
+
+            # 和 get_routes 一致：本地对不上就重拉一次新列表再匹配
+            if picked != "saved" and self._needs_fresh_gamelist(target, zones):
+                if await self._refresh_gamelist(force=True):
+                    data = self._ensure_gamelist_memory() or data
+                    zones, servers = tables(data)
+                    zone_id, server_id, picked = self._pick_selectable(target, zones, servers)
+
+            if zone_id:
+                current["zone_id"] = zone_id
+                current["zone_name"] = next(
+                    (z["zone_name"] for z in zones if z["zone_id"] == zone_id), "")
+                current["server_id"] = server_id
+                current["server_name"] = next(
+                    (s["server_name"] for s in servers.get(zone_id, [])
+                     if s["server_id"] == server_id), "")
+                current["picked"] = picked
+                if picked == "zone_fallback":
+                    current["reason"] = "原服务器已不可用，已改选同分区下的第一个服务器"
+        elif not current.get("server_id") and current.get("server_name"):
+            # 游戏库还没缓存时退而求其次：按名字在本地反查（限定同一游戏）
+            found = self._lookup_server_by_name(current["server_name"], gid)
+            if found:
+                current["zone_id"] = current.get("zone_id") or found[0]
+                current["server_id"] = found[1]
+
+        current.setdefault("source", "local")
+        return {"ok": True, "current": current, "stale": False}
 
     async def set_route(self, game_id: str, zone_id: str, server_id: str,
                         restart: bool = False):
@@ -587,11 +818,10 @@ class Plugin:
         if not server_name:
             return {"ok": False, "message": "服务器不在该分区的可选范围内"}
 
-        # 先看现在是不是在加速，改路线会重连断流
-        was_acced = False
-        if device is not None:
-            st = await self._uu_request("/api/acc", {"deviceinfo": device, "readonly": True})
-            was_acced = (st or {}).get("status") in ("acced", "starting")
+        # 先看现在是不是在加速，改路线会重连断流。
+        # 用本地缓存的加速状态，不再为此多发一次 /api/acc：
+        # 状态由 uu_start / uu_stop / 后台校正维护，口径就是本机真实情况。
+        was_acced = self._acc_status in ("acced", "starting")
 
         stopped = False
         if was_acced and restart:
@@ -633,11 +863,8 @@ class Plugin:
                 msg = "sess 已过期，请从手机 App 重新获取"
             return {"ok": False, "message": msg, "stopped": stopped}
 
-        # 记住上次加速过的游戏，面板在云端回包前也能先显示名字
-        cfg = self._read_config()
-        cfg["last_game"] = {"game_id": game_id, "game_name": game_name,
-                            "zone_name": zone_name, "server_name": server_name}
-        self._write_config(cfg)
+        # 记住这次选的线路（含 id），下次打开弹窗直接本地预选
+        self._save_last_game(new_rec)
 
         restarted = False
         if stopped:
@@ -645,8 +872,20 @@ class Plugin:
             restarted = bool(rs.get("ok"))
 
         line = " · ".join([x for x in (zone_name, server_name) if x])
+        # 把最终记录直接带回，前端 setCurrent 即可，不必再为了"等云端落库"
+        # 去二次请求 get_current_route。
+        current = {
+            "game_id": game_id,
+            "game_name": game_name,
+            "zone_id": zone_id,
+            "zone_name": zone_name,
+            "server_id": server_id,
+            "server_name": server_name,
+            "acc_mode": new_rec.get("acc_mode", "game"),
+            "source": "saved",
+        }
         return {"ok": True, "message": f"已切换线路：{line}", "stopped": stopped,
-                "restarted": restarted}
+                "restarted": restarted, "current": current}
 
     async def refresh_games(self):
         """强制重拉游戏库（下拉里的“刷新”用）。"""
@@ -705,32 +944,23 @@ class Plugin:
         return "  ".join([p for p in parts if p])
 
     async def _refresh_last_game(self):
-        """从云端把当前线路同步进 last_game。失败静默，绝不影响主流程。"""
-        try:
-            _, rec, _, _ = await self._get_device_setting()
-            if not rec or not rec.get("game_id"):
-                return
-            cfg = self._read_config()
-            cfg["last_game"] = {
-                "game_id": rec.get("game_id", ""),
-                "game_name": rec.get("game_name", ""),
-                "zone_name": rec.get("zone_name", ""),
-                "server_name": rec.get("server_name", ""),
-            }
-            self._write_config(cfg)
-        except Exception as e:
-            decky.logger.error(f"同步当前线路失败: {e}")
+        """已废弃：线路一律读本地 last_game，不再为了通知文案去联网。
+
+        tun 事件只代表"本机隧道变了"，线路记录在 uu_start / set_route 时
+        已经写进 config.json，这里没有新东西要查。保留空实现防止漏改。
+        """
+        return
 
     async def _emit_status(self, connected: bool):
         """把状态变化推给前端。
 
         状态事件永远发（前端要靠它把开关打回真实状态），第二个参数 notify
         只决定"要不要弹 toast"。这样通知开关纯粹就是通知，不承担状态同步。
+
+        不发网络请求：只把本机的加速状态落到本地缓存，界面下次读到的就是
+        新的值。
         """
-        # 连上的瞬间顺手矫正一次本地线路快照（比如刚在手机 App 上换过线路），
-        # 让这条通知显示的是真实线路。只在没有缓存时才等它，避免拖慢通知。
-        if connected and not (self._read_config().get("last_game") or {}).get("game_id"):
-            await self._refresh_last_game()
+        self._set_acc_status("acced" if connected else "noacc")
         await decky.emit(
             "uu_status_change", connected, self._route_text(), bool(self.monitor_enabled)
         )
@@ -821,6 +1051,9 @@ class Plugin:
                         self.monitor_task = asyncio.create_task(
                             self._monitor_tun_events(is_wakeup=True, apply_delay=True)
                         )
+                        # 唤醒属于"后台启动"：后台校正一次线路与加速状态。
+                        # 界面自己永远不查，所以这是它拿到最新数据的时机之一。
+                        asyncio.create_task(self._sync_from_cloud())
             except asyncio.CancelledError:
                 break
             except Exception as e:

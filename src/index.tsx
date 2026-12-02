@@ -15,9 +15,11 @@ import { callable, addEventListener, removeEventListener, toaster } from "@decky
 import { FaBolt } from "react-icons/fa";
 import { useState, useEffect, useRef, useMemo } from "react";
 
-type Game = { game_id: string; game_name: string; aliases?: string; icon?: string };
+type Game = { game_id: string; game_name: string; aliases?: string; icon?: string; is_hot?: boolean };
 type Zone = { zone_id: string; zone_name: string };
 type Server = { server_id: string; server_name: string };
+// acc_node 只来自后端合并的加速实况（/api/acc-detail），用户没手动选线路时才有
+type AccNode = { name?: string; line_name?: string; latency?: number; score?: string };
 type Current = {
   game_id?: string;
   game_name?: string;
@@ -27,6 +29,13 @@ type Current = {
   server_name?: string;
   acc_status?: string;
   offline?: boolean;
+  source?: "saved" | "acc_detail" | "local";
+  acc_node?: AccNode;
+  stale?: boolean;
+  // 后端对"上次线路已不可用"的处理结果，见 main.py get_routes
+  picked?: "saved" | "zone_fallback" | "first" | "";
+  disconnected?: boolean;
+  reason?: string;
 };
 
 const lineOf = (c: Current) =>
@@ -89,6 +98,13 @@ const RouteModal = ({ closeModal }) => {
   const [sess, setSess] = useState("");
   const [sessEditing, setSessEditing] = useState(false);
   const [busyZone, setBusyZone] = useState(false);
+  // 打开弹窗时必须先知道"当前在用哪个线路"，否则会把空 state 当默认值渲染。
+  // routeLoading 期间不显示"没有匹配的游戏"这类结论性文案，routeErr 表示没读到。
+  const [routeLoading, setRouteLoading] = useState(true);
+  const [routeErr, setRouteErr] = useState(false);
+  // 后端发现"上次线路在新列表里不存在"时会改选/断开，这里把原因摆出来，
+  // 否则用户只会看到线路莫名其妙变了。
+  const [routeNote, setRouteNote] = useState("");
 
   useEffect(() => {
     const getCfg = callable<[], { sess: string }>("get_uu_config");
@@ -105,20 +121,32 @@ const RouteModal = ({ closeModal }) => {
       .finally(() => setLoading(false));
   }, []);
 
-  // 当前线路（打开弹窗时定位选中项）
+  // 当前线路（打开弹窗时定位选中项）。
+  // 后端 get_current_route 现在只读本地（config.json 的 last_game +
+  // gamelist 缓存），返回是同步级的，所以弹窗一打开就有真实的
+  // zone_id / server_id，保存按钮直接可点，断网时也一样。
   useEffect(() => {
+    let alive = true;
     const getCur = callable<[], { ok: boolean; current: Current }>("get_current_route");
     getCur()
       .then((r) => {
+        if (!alive) return;
         const c = (r && r.current) || {};
         if (c.game_id) {
           setGame({ game_id: c.game_id, game_name: c.game_name || "" });
           setZoneId(c.zone_id || "");
           setServerId(c.server_id || "");
           setQ(c.game_name || "");
+          if (c.reason) setRouteNote(c.reason);
+        } else if (!(r && r.ok)) {
+          setRouteErr(true);
         }
       })
-      .catch(() => {});
+      .catch(() => alive && setRouteErr(true))
+      .finally(() => alive && setRouteLoading(false));
+    return () => {
+      alive = false;
+    };
   }, []);
 
   // 选了游戏就拉它的分区表
@@ -126,7 +154,10 @@ const RouteModal = ({ closeModal }) => {
     if (!game) return;
     let alive = true;
     setBusyZone(true);
-    const getRoutes = callable<[string], { ok: boolean; zones: Zone[]; servers: Record<string, Server[]>; message?: string }>("get_routes");
+    // 换游戏/换线路时先清掉上一次的列表，避免慢网下旧分区和"加载中"同时出现
+    setZones([]);
+    setServers({});
+    const getRoutes = callable<[string], { ok: boolean; zones: Zone[]; servers: Record<string, Server[]>; current?: Current; message?: string }>("get_routes");
     getRoutes(game.game_id)
       .then((r) => {
         if (!alive) return;
@@ -135,15 +166,28 @@ const RouteModal = ({ closeModal }) => {
           const sv = r.servers || {};
           setZones(zs);
           setServers(sv);
-          // 分区一出现就选中第一组，保证"选了游戏就一定有一整套线路"，
-          // 不留分区/服务器为空的中间态。已选过的（打开弹窗定位当前线路）不覆盖。
-          const firstZone = zs[0];
-          const keepZone = zoneId && zs.some((z) => z.zone_id === zoneId);
-          const nextZone = keepZone ? zoneId : firstZone?.zone_id || "";
+          // 选中项以后端为准：后端已经校验过"这条线路真的可选"，
+          // 记录失效时会回退到该游戏的第一条可用线路。前端不再自己推断，
+          // 避免两边判断不一致导致选中一个不存在的 id。
+          const c = r.current || {};
+          const backendZone = c.zone_id && zs.some((z) => z.zone_id === c.zone_id) ? c.zone_id : "";
+          const backendServer =
+            backendZone && (sv[backendZone] || []).some((s) => s.server_id === c.server_id)
+              ? c.server_id
+              : "";
+          // 用户在本局面板里改过选择时，尊重用户的选择，不被覆盖
+          const keepZone = !!zoneId && zs.some((z) => z.zone_id === zoneId);
+          const nextZone = keepZone ? zoneId : backendZone || zs[0]?.zone_id || "";
           setZoneId(nextZone);
           const pool = sv[nextZone] || [];
-          const keepServer = serverId && pool.some((s) => s.server_id === serverId);
-          setServerId(keepServer ? serverId : pool[0]?.server_id || "");
+          const keepServer = nextZone === zoneId && !!serverId &&
+            pool.some((s) => s.server_id === serverId);
+          const nextServer = keepServer
+            ? serverId
+            : nextZone === backendZone && backendServer
+              ? backendServer
+              : pool[0]?.server_id || "";
+          setServerId(nextServer);
         } else {
           setZones([]);
           setServers({});
@@ -159,6 +203,16 @@ const RouteModal = ({ closeModal }) => {
 
   const results = useMemo(() => matchGames(games, q), [games, q]);
   const curServers = useMemo(() => servers[zoneId] || [], [servers, zoneId]);
+  // 空态推荐：没选游戏、也没输入时，用已经加载在内存里的游戏库凑一份
+  // 常用游戏，绝不为了这个再发请求。官方 is_hot 只有个位数，优先用它，
+  // 不够就从库里补足。
+  const suggestions = useMemo(() => {
+    const hot = games.filter((g) => g.is_hot).slice(0, 12);
+    if (hot.length >= 12) return hot;
+    const seen = new Set(hot.map((g) => g.game_id));
+    const fill = games.filter((g) => !seen.has(g.game_id)).slice(0, 12 - hot.length);
+    return hot.concat(fill);
+  }, [games]);
   // 与手机 App 一致：必须选到具体服务器才能保存，不接受空 server_id
   const canSave = !!(game && zoneId && serverId);
 
@@ -181,7 +235,8 @@ const RouteModal = ({ closeModal }) => {
         if (r.stopped && !r.restarted) {
           toastOnce("线路已保存，但重新开启加速失败");
         }
-        closeModal();
+        // 把后端带回的最终记录交给面板，省掉"关窗后再等 800ms 刷新"那一步
+        closeModal(r.current);
       } else {
         toastOnce((r && r.message) || "保存失败");
       }
@@ -193,6 +248,24 @@ const RouteModal = ({ closeModal }) => {
 
   // 选中态用蓝色实心。焦点环是 Decky 用 box-shadow 画的，和内联 background
   // 不冲突，所以不设 noFocusRing，保留系统焦点提示。
+  const renderGameRow = (g: Game) => (
+    <Focusable
+      key={g.game_id}
+      onActivate={() => selectGame(g)}
+      onClick={() => selectGame(g)}
+      style={{ padding: "8px 10px", borderRadius: "6px", background: "rgba(255,255,255,0.08)", fontSize: "13px" }}
+    >
+      {g.game_name}
+    </Focusable>
+  );
+
+  const selectGame = (g: Game) => {
+    setGame(g);
+    setQ(g.game_name);
+    setZoneId("");
+    setServerId("");
+  };
+
   const chipStyle = (on: boolean) => ({
     padding: "6px 12px",
     borderRadius: "20px",
@@ -220,7 +293,7 @@ const RouteModal = ({ closeModal }) => {
         {/* sess：有值只显示一部分，点编辑才展开。整行做成焦点组，
             编辑按钮才能被手柄选中。 */}
         <Focusable style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", opacity: 0.8 }}>
-          <span>sess</span>
+          <span>手机端sess</span>
           {sessEditing ? (
             <Focusable style={{ flex: 1 }}>
               <TextField
@@ -266,38 +339,42 @@ const RouteModal = ({ closeModal }) => {
           />
         </Focusable>
 
+        {routeNote ? (
+          <div style={{ fontSize: "12px", color: "#ffd27d" }}>{routeNote}</div>
+        ) : null}
+
         {loading ? (
           <div style={{ fontSize: "12px", opacity: 0.7 }}>正在加载游戏库…</div>
         ) : err ? (
           <div style={{ fontSize: "12px", color: "#ffb4b4" }}>{err}</div>
         ) : null}
 
-        {/* 搜索结果 */}
-        {!game && q.trim() && !loading ? (
+        {/* 游戏选择区：三段式，任何时候都必须有一块可见内容。
+            旧版只在 q 非空时渲染，空态（game=null、q=""）整块消失，
+            用户看到的就是"游戏选择区没了"。 */}
+        {!game && !loading ? (
           <Focusable style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "2px" }}>
-            {results.length === 0 ? (
-              <div style={{ fontSize: "12px", opacity: 0.7 }}>没有匹配的游戏</div>
+            {q.trim() ? (
+              results.length === 0 ? (
+                <div style={{ fontSize: "12px", opacity: 0.7 }}>没有匹配的游戏</div>
+              ) : (
+                results.map(renderGameRow)
+              )
+            ) : routeLoading ? (
+              <div style={{ fontSize: "12px", opacity: 0.7 }}>正在读取当前线路…</div>
             ) : (
-              results.map((g) => (
-                <Focusable
-                  key={g.game_id}
-                  onActivate={() => {
-                    setGame(g);
-                    setQ(g.game_name);
-                    setZoneId("");
-                    setServerId("");
-                  }}
-                  onClick={() => {
-                    setGame(g);
-                    setQ(g.game_name);
-                    setZoneId("");
-                    setServerId("");
-                  }}
-                  style={{ padding: "8px 10px", borderRadius: "6px", background: "rgba(255,255,255,0.08)", fontSize: "13px" }}
-                >
-                  {g.game_name}
-                </Focusable>
-              ))
+              <>
+                <div style={{ fontSize: "12px", opacity: 0.7, marginBottom: "4px" }}>
+                  {routeErr
+                    ? "没读到当前线路（网络或 sess 可能有问题），先选一个游戏试试"
+                    : `常用游戏（共 ${games.length} 款，上面的搜索框可查全部）`}
+                </div>
+                {suggestions.length === 0 ? (
+                  <div style={{ fontSize: "12px", opacity: 0.7 }}>游戏库为空，点下方保存前先在上面搜索游戏</div>
+                ) : (
+                  suggestions.map(renderGameRow)
+                )}
+              </>
             )}
           </Focusable>
         ) : null}
@@ -309,6 +386,19 @@ const RouteModal = ({ closeModal }) => {
               游戏：<b style={{ opacity: 1 }}>{game.game_name}</b>
               {busyZone ? " （加载分区…）" : ""}
             </div>
+
+            {/* 慢网时分区没回来，不能留白：给明确占位，让用户知道是在等而不是"没得选" */}
+            {busyZone && zones.length === 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px", opacity: 0.6 }}>
+                <div style={{ fontSize: "12px" }}>线路读取中，请稍候…</div>
+                {[0, 1, 2].map((i) => (
+                  <div
+                    key={i}
+                    style={{ height: "18px", borderRadius: "6px", background: "rgba(255,255,255,0.12)", width: `${78 - i * 12}%` }}
+                  />
+                ))}
+              </div>
+            ) : null}
 
             {zones.length > 0 ? (
               <div>
@@ -364,9 +454,12 @@ const RouteModal = ({ closeModal }) => {
             DialogButton 自带 focusable，外面不要再套一层 Focusable，否则会出现
             两个重复的焦点停靠点。内容超出可视区时可以滚动，保证能移到这里。 */}
         <Focusable style={{ display: "flex", gap: "10px", justifyContent: "flex-end", marginTop: "4px" }}>
-          <DialogButton style={{ width: "100px" }} focusable onClick={closeModal}>
+          <DialogButton style={{ width: "100px" }} focusable onClick={() => closeModal()}>
             取消
           </DialogButton>
+          {busyZone && zones.length === 0 ? (
+            <div style={{ alignSelf: "center", fontSize: "11px", opacity: 0.6 }}>分区加载中</div>
+          ) : null}
           <DialogButton
             style={{ width: "100px" }}
             focusable
@@ -445,9 +538,16 @@ const UUContent = () => {
 
   const fetchCurrent = async () => {
     try {
-      const getCur = callable<[], { ok: boolean; current: Current }>("get_current_route");
+      const getCur = callable<[], { ok: boolean; current: Current; stale?: boolean }>("get_current_route");
       const r = await getCur();
-      setCurrent((r && r.current) || {});
+      const c = (r && r.current) || {};
+      if (c.game_id) {
+        // 带 stale 标记：数据是旧快照时，面板文案要说明，而不是装作最新
+        setCurrent({ ...c, stale: !!(r && r.stale) });
+      } else {
+        // 一条来源都没有才清空；读失败但本地有记录时后端会带回来，不会走到这里
+        setCurrent({});
+      }
     } catch (e) {
       console.error(e);
     }
@@ -510,7 +610,8 @@ const UUContent = () => {
         if (actual !== turnOn) {
           toastOnce(turnOn ? "开启失败，隧道未建立" : "停止未生效，隧道仍在");
         }
-        setTimeout(fetchCurrent, 1500);
+        // 启停已经把线路快照写进本地，直接重读即可，不用再等云端。
+        fetchCurrent();
       }
     } catch (e) {
       const text = "调用失败: " + String(e);
@@ -536,15 +637,27 @@ const UUContent = () => {
   const openRoute = () => {
     const modal = showModal(
       <RouteModal
-        closeModal={() => {
+        closeModal={(saved?: Current) => {
           modal.Close();
-          setTimeout(fetchCurrent, 800);
+          if (saved && saved.game_id) {
+            // 保存成功时后端把最终记录随返回值带回来了，直接用，不再等 800ms
+            // 去二次请求。云端记录落库有延迟，那 800ms 原本就是在赌这个。
+            setCurrent(saved);
+          } else {
+            // 未保存就关：立刻刷新一次，看看这段期间线路有没有被别人改过
+            fetchCurrent();
+          }
         }}
       />
     );
   };
 
   const line = lineOf(current);
+  // 面板第二行三态：本地记录的线路 > 已选游戏未选线路 > 占位。
+  // 线路完全来自本地快照，不再显示"云端实况节点"——那需要额外联网，
+  // 而这里的原则是界面不主动查云端。
+  const routeSub =
+    line || (current.game_id ? "自动匹配" : "点击选择游戏与线路");
 
   return (
     <>
@@ -568,7 +681,7 @@ const UUContent = () => {
                 {current.game_name || "未选择游戏"}
               </div>
               <div style={{ fontSize: "12px", opacity: 0.7, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {line || (current.game_id ? "自动匹配" : "点击选择游戏与线路")}
+                {routeSub}
               </div>
             </div>
             <div style={{ fontSize: "18px", opacity: 0.5, marginLeft: "8px" }}>›</div>
